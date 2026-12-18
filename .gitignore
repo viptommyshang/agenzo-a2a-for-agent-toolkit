@@ -18,3 +18,5 @@ __pycache__/
 .kiro
 logs
 .server.pid
+.env.*
+!.env.example
