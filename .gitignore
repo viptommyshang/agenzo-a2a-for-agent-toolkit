@@ -15,8 +15,10 @@ __pycache__/
 
 # OS
 .DS_Store
-.kiro
-logs
-.server.pid
+# Local env files（保留示例文件）与本地日志
 .env.*
 !.env.example
+logs/
+# Kiro 本地配置与本地服务 pid
+.kiro
+.server.pid
