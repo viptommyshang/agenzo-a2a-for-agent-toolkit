@@ -19,3 +19,6 @@ __pycache__/
 .env.*
 !.env.example
 logs/
+# Kiro 本地配置与本地服务 pid
+.kiro
+.server.pid

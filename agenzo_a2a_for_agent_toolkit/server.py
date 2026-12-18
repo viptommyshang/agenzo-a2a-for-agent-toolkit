@@ -28,8 +28,11 @@ like any other scenario (no code changes here):
     ``payment_method_id`` to ``start_token_creation`` to skip the picker), then it is minted by the
     CARD BRAND on ALL THREE
     rails: UnionPay (``open_url`` checkout passkey → poll to ACTIVE), Visa (``open_url`` payment_url
-    FIDO passkey → poll to ACTIVE), or Mastercard (SYNCHRONOUS — no browser step). No charge
-    and no ``charge_no`` occur; ``payment.token-result`` returns the ``payment_token_id`` (+ status).
+    FIDO passkey → poll to ACTIVE), or Mastercard — an acquiring-gateway Mastercard mints
+    SYNCHRONOUSLY (no browser step), while a Mastercard AGENT PAY card needs an authentication page
+    on EVERY mint (``payment.mc-action-required``: ``open_url`` → ``paid`` → poll ``payment.await``
+    to ACTIVE). No charge and no ``charge_no`` occur; ``payment.token-result`` returns the
+    ``payment_token_id`` (+ status).
     NOTE: minting is NOT UnionPay-only here — EVERY listed brand mints. (This differs from
     ``start_payment`` / ``pay``, where only UnionPay mints and Visa / Mastercard are handed back as a
     ``payment_method_id``.)
@@ -1090,7 +1093,16 @@ async def act(session_id: str, component: str, action: str, payload: dict[str, A
     CASE-INSENSITIVELY (restating ``REDAUG`` against a ``redaug`` token is consistent), or the charge
     is refused with ``PROVIDER_MISMATCH``; it never rewrites the token nor moves a token's charge to
     another store. The REFUND entry card does NOT accept ``provider_id``: passing it has no effect,
-    because a refund always returns to the original charge's store."""
+    because a refund always returns to the original charge's store.
+
+    MASTERCARD AGENT PAY card binding: ``act(sid, "payment.method-add", "submit",
+    {"brand": "mastercard_agentpay"})`` — nothing else. Do NOT ask the user for a card number or an
+    email, and never take card details into the conversation. The reply is
+    ``payment.method-add-required-card``: ``open_url`` its ``link_url`` (the cardholder enters the
+    Mastercard card on the platform's card page and completes Mastercard authentication there; a
+    non-Mastercard card is refused), send the ``bound`` callback, then
+    ``poll(sid, "payment.method-add-await-card")`` until ACTIVE / FAILED / EXPIRED. Paying with the
+    card still needs ``start_token_creation``."""
     bridge = _get_bridge()
     payload = payload or {}
     # 入口 form 卡的预填字段兜底：编排器已把抽取结果（如 list_statuses）预填进上一张 form 卡的 data，
@@ -1265,6 +1277,14 @@ async def start_payment(
         To bind a UnionPay card you MUST pass ``brand:"unionpay"`` explicitly. (Legacy note: any
         non-``unionpay`` value still lands on the unified card page, since the gate is simply
         "is it unionpay or not" — do not emit a card-brand name here.)
+          · ``brand:"mastercard_agentpay"`` → Mastercard AGENT PAY binding. Submit just
+            ``{"brand":"mastercard_agentpay"}`` — do NOT ask for a card number or an email.
+            Reply ``payment.method-add-required-card`` → ``open_url`` its ``link_url`` (the cardholder
+            enters the Mastercard card and completes Mastercard authentication on the platform's card
+            page) → ``bound`` → ``poll`` ``payment.method-add-await-card`` to ACTIVE / FAILED / EXPIRED.
+        A Mastercard Agent Pay card can NOT be charged on THIS direct-charge rail: it needs an
+        authentication page on every payment, so mint a token for it with ``start_token_creation``
+        and settle with that ``payment_token_id``.
 
     Drive this session with STRUCTURED ``act(...)`` calls ONLY — do not send natural-language
     ``send_message`` here (free text in a payment sub-flow gets misrouted). Reuse THIS session for
@@ -1371,8 +1391,16 @@ async def start_token_creation(
     payment_token_id. Having a bound card is NEVER a reason to charge it directly via the
     direct-charge rail; that direct charge is only for an explicit user choice to skip the network
     token. Minting works on ALL THREE rails by the CARD's brand: UnionPay (``open_url`` checkout passkey →
-    poll to ACTIVE), Visa (``open_url`` payment_url FIDO passkey → poll to ACTIVE), or Mastercard
-    (SYNCHRONOUS — no browser step).
+    poll to ACTIVE), Visa (``open_url`` payment_url FIDO passkey → poll to ACTIVE), or Mastercard —
+    an acquiring-gateway Mastercard mints SYNCHRONOUSLY (no browser step), while a Mastercard AGENT
+    PAY card (bound with ``brand:"mastercard_agentpay"``; its picker row still says
+    ``payment_brand="mastercard"`` — forward that row's ``carries`` verbatim) needs the cardholder's
+    confirmation on EVERY mint: the reply is ``payment.mc-action-required`` → ``open_url`` its
+    authentication page (over A2A this is a platform-hosted payment page: the cardholder presses
+    Continue there and it opens the Mastercard window and reports the result) → send ``paid`` →
+    ``poll(sid, "payment.await")`` until ``data.status`` is
+    ACTIVE (you may get ``payment.token-result`` or ``payment.await`` with status ACTIVE — both mean
+    done; the ``payment_token_id`` is the one on ``payment.mc-action-required``) or FAILED.
 
     ``token_credential`` (optional) picks WHICH CREDENTIAL the minted token carries, and that choice
     decides whether the LATER charge is silent. Not applicable to UnionPay cards. A card that does not
@@ -1383,8 +1411,12 @@ async def start_token_creation(
       · ``"gateway_token"`` — mints NOTHING: the token carries the card's own acquiring-gateway (COF) token
         and NO cryptogram, so the charge goes out as ``paymentMethod.type=token`` and settles in ONE
         call with **NO 3DS page and NO browser step**.
-    ``dynamic_data_type`` (optional, VISA cards ONLY — ignored for UnionPay / Mastercard) picks WHICH one-time
-    data the Visa token carries; omitted = ``"TAVV"``. Choose it from what the user will DO with the token:
+    ``dynamic_data_type`` (optional; applies to Visa cards and Mastercard Agent Pay cards — ignored for
+    UnionPay / other Mastercard cards) picks WHICH one-time data the token carries. Visa: ``"TAVV"``
+    (omitted = TAVV) or ``"DAVV"``. Mastercard Agent Pay: ``"DSRP"`` (omitted = DSRP, a cryptogram
+    Agenzo charges with) or ``"DTVC"`` (dynamic CVC in ``networkToken.cvv``, for an external card
+    form); for a Mastercard Agent Pay card, "fill the card on an external website" means pass DTVC,
+    not DAVV. A DTVC token can NOT be charged through the platform (the charge is refused). Choose it from what the user will DO with the token:
       · the user ALREADY said it is for ordering online / filling an external merchant's checkout page
         (e.g. "帮我生成一个网络令牌，用来网上下单") → pass ``"DAVV"`` and do NOT ask again. The result
         (``payment.token-result``) then returns the token card number (``networkToken.value``), expiry
@@ -1504,7 +1536,8 @@ async def start_token_creation(
     cart clears through the platform's aggregate store and is NOT split by the sub-orders' acquiring
     providers — declaring a single provider (e.g. ``redaug``) is refused with ``PROVIDER_MISMATCH``.
     If each provider must clear into its own store, do not aggregate: lock, mint and pay the orders
-    one by one. Mastercard mints this aggregate token SYNCHRONOUSLY (no passkey). See
+    one by one. An acquiring-gateway Mastercard mints this aggregate token SYNCHRONOUSLY (no
+    passkey); a Mastercard Agent Pay card still needs its authentication page. See
     ``guide()``'s TRIP AGGREGATE PAYMENT section for the full mint→checkout→confirm→settle order."""
     bridge = _get_bridge()
     if member_id:
@@ -1958,12 +1991,24 @@ PAYMENT — INDEPENDENT NETWORK-TOKEN DIRECT CHARGE is the DEFAULT MAIN PATH (ow
         picks the RAIL, not the card brand: `unionpay` → UPI enrollment; omitted → the unified
         card-entry page, which detects Visa vs Mastercard from the BIN itself. Omitting `brand`
         does NOT mean UnionPay — pass `unionpay` explicitly for that. Never pick the rail for the user.
+  • MASTERCARD AGENT PAY (rail value `mastercard_agentpay`): submit `payment.method-add#submit` with
+    just {"brand":"mastercard_agentpay"} — do NOT ask for a card number or an email. Reply
+    `payment.method-add-required-card` → open_url its link_url (the cardholder enters the Mastercard
+    card and completes Mastercard authentication on the platform's card page; non-Mastercard cards
+    are refused) → send `bound` → poll
+    `payment.method-add-await-card` until ACTIVE / FAILED / EXPIRED. Such a card needs the
+    cardholder's confirmation on EVERY payment, so it is NEVER charged via start_payment /
+    direct_card_charge: mint with start_token_creation (picker row payment_brand="mastercard";
+    forward its carries) → `payment.mc-action-required` → open_url → `paid` → poll `payment.await`
+    until status ACTIVE (`payment.token-result` or `payment.await` with ACTIVE both mean done) →
+    settle the order's pay with that payment_token_id.
   • Routing follows the card the USER picked in the start_payment picker, by its payment_brand:
     a UnionPay card mints a token via a passkey (open_url → poll to ACTIVE) → payment_token_id;
     any other brand (mastercard / visa) is returned directly as payment_method_id.
   • STANDALONE TOKEN CREATION shares the same minting: the ``create-token`` scenario (start it with
     book("create a network token …")) mints a reusable network token on ALL THREE rails — UnionPay
-    (passkey), Visa (FIDO passkey), and Mastercard (synchronous, no browser); start_token_creation
+    (passkey), Visa (FIDO passkey), and Mastercard (an acquiring-gateway Mastercard is synchronous,
+    no browser; a Mastercard Agent Pay card needs its authentication page); start_token_creation
     drives this same mint for the main path with an order_id bound. So do NOT tell the user network
     tokens are "UnionPay-only", and do NOT steer them to add a UnionPay card just to mint one — any
     listed card (including a Mastercard) can be minted. The "only UnionPay mints, Visa / Mastercard
@@ -2029,8 +2074,9 @@ TRIP AGGREGATE PAYMENT — settle a whole cart of locked orders in ONE charge (t
          aggregate store and is NOT split by the sub-orders' acquiring providers — declaring a single
          provider (e.g. redaug) is refused with PROVIDER_MISMATCH. If each provider must clear into
          its own store, do not aggregate: lock, mint and pay the orders one by one.
-         Pick a bound card when the create-token picker lists them (Mastercard mints
-         SYNCHRONOUSLY, no passkey; UnionPay/Visa use a passkey → poll to ACTIVE).
+         Pick a bound card when the create-token picker lists them (an acquiring-gateway
+         Mastercard mints SYNCHRONOUSLY, no passkey; UnionPay/Visa and a Mastercard Agent Pay card
+         use a confirmation page → poll to ACTIVE).
          This yields ONE payment_token_id
          whose frozen amount = the cart total and whose external_transaction_id = the payment-group id.
       3) Back in the TRIP session, send the cart-summary's checkout action CARRYING that
