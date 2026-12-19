@@ -153,10 +153,44 @@ A2A `contextId` is reused for the whole session (`start_payment` opens a separat
 
 ## Payment notes
 
-Payment runs in its own session. `start_payment` returns your ACTIVE cards; **Visa / Mastercard**
-cards are used directly by `payment_method_id`, while **UnionPay** cards go through a
-`checkout_url` passkey (Kiro opens it via `open_url`, you complete it, then it polls to `ACTIVE`
-and gets a `payment_token_id`). The resulting id is attached to the booking `confirm`.
+Payment runs in its own session, separate from the booking session. Hotel, flight and ride are
+lock-then-pay: create-order only locks the order, and money moves at the `pay` step. The default
+path is token-first, also when the user already has a bound card:
+
+1. **Lock**: run create-order in the booking session to get the `order_id` and its amount.
+2. **Mint**: call `start_token_creation` with that amount and `order_id`. It lists the member's
+   bound cards (or pass the card's `payment_method_id` when the user already named it) and mints a
+   network token from that card without charging it. Every brand mints: UnionPay and Visa open a
+   passkey page, an acquiring-gateway Mastercard mints with no browser step, and a Mastercard Agent
+   Pay card opens an authentication page (see below).
+3. **Pay**: back in the booking session, send the settle action with the minted
+   `payment_token_id`.
+
+Charge a bound card directly (`start_payment` to pick the card, then settle with its
+`payment_method_id` and `direct_card_charge=true`) only when the user explicitly chooses to skip
+the network token. Having a bound card is not a reason to charge it directly. A Mastercard Agent
+Pay card cannot take the direct charge.
+
+### Mastercard Agent Pay
+
+A Mastercard Agent Pay card is a separate kind of Mastercard card, and it pays only with a
+`payment_token_id`:
+
+- **Add the card**: `act(sid, "payment.method-add", "submit", {"brand": "mastercard_agentpay"})`
+  and nothing else; do not ask the user for a card number or an email. Open the `link_url` of the
+  returned `payment.method-add-required-card` with `open_url` (the cardholder enters the Mastercard
+  card and completes Mastercard authentication on the platform's page), send `bound`, then
+  `poll(sid, "payment.method-add-await-card")` until `ACTIVE`, `FAILED` or `EXPIRED`.
+- **Mint a token**: `start_token_creation`. The cardholder confirms on EVERY mint: the reply is
+  `payment.mc-action-required` → `open_url` its authentication page → send `paid` →
+  `poll(sid, "payment.await")` until `ACTIVE` or `FAILED`. The `payment_token_id` is the one on
+  `payment.mc-action-required`. In the card picker the row still says
+  `payment_brand="mastercard"`; forward that row's `carries` verbatim.
+- **`dynamic_data_type`**: `"DSRP"` (default, a cryptogram Agenzo charges with) or `"DTVC"` (a
+  dynamic CVC in `networkToken.cvv`, for an external card form). A DTVC token cannot be charged
+  through the platform.
+- **Pay**: settle with that `payment_token_id`. This card cannot be charged on the direct-charge
+  rail (`payment_method_id` with `direct_card_charge`), so `start_payment` alone is not enough.
 
 ### Breaking change — field names (settle a bound card directly)
 
