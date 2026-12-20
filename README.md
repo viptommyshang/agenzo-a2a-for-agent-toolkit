@@ -180,7 +180,10 @@ A Mastercard Agent Pay card is a separate kind of Mastercard card, and it pays o
   and nothing else; do not ask the user for a card number or an email. Open the `link_url` of the
   returned `payment.method-add-required-card` with `open_url` (the cardholder enters the Mastercard
   card and completes Mastercard authentication on the platform's page), send `bound`, then
-  `poll(sid, "payment.method-add-await-card")` until `ACTIVE`, `FAILED` or `EXPIRED`.
+  `poll(sid, "payment.method-add-await-card")` until `ACTIVE`, `FAILED` or `EXPIRED`. On `FAILED`,
+  `data.failureCode` `PASSKEY_NOT_CREATED` means the passkey step was skipped: ask the cardholder to
+  add the card again and create a passkey, or press LINK PASSKEY when Mastercard offers the passkey
+  already on the device (needed for a new card; re-adding the same card needs only the issuer check).
 - **Mint a token**: `start_token_creation`. The cardholder confirms on EVERY mint: the reply is
   `payment.mc-action-required` → `open_url` its authentication page → send `paid` →
   `poll(sid, "payment.await")` until it returns `payment.token-result` (`paid` may return it
