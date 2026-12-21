@@ -31,11 +31,12 @@ like any other scenario (no code changes here):
     FIDO passkey → poll to ACTIVE), or Mastercard — an acquiring-gateway Mastercard mints
     SYNCHRONOUSLY (no browser step), while a Mastercard AGENT PAY card needs an authentication page
     on EVERY mint (``payment.mc-action-required``: ``open_url`` → ``paid`` → poll ``payment.await``
-    to ACTIVE). No charge and no ``charge_no`` occur; ``payment.token-result`` returns the
-    ``payment_token_id`` (+ status).
-    NOTE: minting is NOT UnionPay-only here — EVERY listed brand mints. (This differs from
-    ``start_payment`` / ``pay``, where only UnionPay mints and Visa / Mastercard are handed back as a
-    ``payment_method_id``.)
+    until it returns ``payment.token-result``). No charge and no ``charge_no`` occur;
+    ``payment.token-result`` returns the ``payment_token_id`` (+ status).
+    NOTE: minting is NOT UnionPay-only here — EVERY listed brand mints. (``start_payment`` hands a
+    picked Visa / Mastercard card back as a ``payment_method_id``, but paying an order still defaults to
+    a token minted from that card here; ``payment_method_id`` settles only with an explicit
+    ``direct_card_charge=true`` user choice, and never for a Mastercard Agent Pay card.)
 Never auto-confirm a funds action (pay/refund) — always surface the confirm card's amount to the
 user and only send ``confirm`` after they approve. Drive the whole sub-flow with structured
 ``act(...)`` (no free-text ``send_message`` mid-payment).
@@ -1068,8 +1069,9 @@ async def act(session_id: str, component: str, action: str, payload: dict[str, A
     Do not pick by price/distance/rating/position, and do not auto-pick even a single option — confirm
     it with the user first.
 
-    To attach a payment result, include ``payment_token_id`` (UnionPay) or ``payment_method_id``
-    (Visa / Mastercard) in the payload of the action that SETTLES money (see ``start_payment``).
+    To attach a payment result, include ``payment_token_id`` (the default for EVERY brand, minted with
+    ``start_token_creation``) in the payload of the action that SETTLES money; ``payment_method_id``
+    only with an explicit ``direct_card_charge=true`` user choice (see ``start_payment``).
     DO NOT GUESS WHICH ACTION THAT IS — read the action's ``carries``: the settling action is the one
     whose ``carries`` lists ``payment_token_id`` / ``payment_method_id``. HOTEL, RIDE and FLIGHT are
     all lock-then-pay: their order ``confirm`` only LOCKS the room / fare and moves NO money (it does
@@ -1253,8 +1255,9 @@ async def start_payment(
         The routing follows the CHOSEN card's ``payment_brand``: a UnionPay card mints a
         network-token via a passkey (open_url → poll to ACTIVE) yielding ``payment_token_id``;
         **any other brand** (``mastercard`` for Mastercard-and-friends, ``visa`` for a VTS-bound Visa) is
-        returned directly as ``payment_method_id`` (no passkey) for the host order to settle
-        server-side. Attach whichever the confirm action ``carries`` names.
+        returned directly as ``payment_method_id`` (no passkey). To pay an order with it, mint a token
+        from that ``payment_method_id`` with ``start_token_creation`` (token-first default);
+        ``payment_method_id`` itself settles only with an explicit ``direct_card_charge=true``.
       - If selecting a method returns a card with an ``open_url`` action (passkey / enrollment /
         card entry), call ``open_url`` on the URL at that card's ``data`` field, have the user finish,
         send the action's ``callback`` id, then ``poll(session_id, component)`` until
@@ -1296,7 +1299,8 @@ async def start_payment(
     already named the exact card to use, you MAY instead pass its ``payment_method_id`` to this tool:
     the orchestrator resolves the card's ``payment_brand`` from that id and SKIPS the
     ``payment.method-list`` picker, routing straight on the card's rail (UnionPay mints the
-    network-token; Visa / Mastercard is handed back as the ``payment_method_id``) — in that case do NOT also
+    network-token; Visa / Mastercard is handed back as the ``payment_method_id``, which you then mint a
+    token from with ``start_token_creation`` to pay) — in that case do NOT also
     send a ``select-method``. Pass it ONLY for a card the user explicitly chose; leave it empty to let
     the user pick (never a platform/member default). (Earlier builds required omitting it because the
     picker was gated on the brand and a lone ``payment_method_id`` left ``payment_brand`` uncaptured;
@@ -1398,9 +1402,11 @@ async def start_token_creation(
     confirmation on EVERY mint: the reply is ``payment.mc-action-required`` → ``open_url`` its
     authentication page (over A2A this is a platform-hosted payment page: the cardholder presses
     Continue there and it opens the Mastercard window and reports the result) → send ``paid`` →
-    ``poll(sid, "payment.await")`` until ``data.status`` is
-    ACTIVE (you may get ``payment.token-result`` or ``payment.await`` with status ACTIVE — both mean
-    done; the ``payment_token_id`` is the one on ``payment.mc-action-required``) or FAILED.
+    ``poll(sid, "payment.await")`` until it returns ``payment.token-result`` (``paid`` returns it
+    directly when the token is already final). That card also arrives on FAILED: check
+    ``data.status == "ACTIVE"``; only then does it carry ``networkToken`` (the DTVC cvv and its
+    ``dynamicDataExpiration`` are only there, never on ``payment.await``), and FAILED carries
+    ``failureCode``.
 
     ``token_credential`` (optional) picks WHICH CREDENTIAL the minted token carries, and that choice
     decides whether the LATER charge is silent. Not applicable to UnionPay cards. A card that does not

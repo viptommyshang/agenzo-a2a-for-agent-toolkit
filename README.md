@@ -180,15 +180,20 @@ A Mastercard Agent Pay card is a separate kind of Mastercard card, and it pays o
   and nothing else; do not ask the user for a card number or an email. Open the `link_url` of the
   returned `payment.method-add-required-card` with `open_url` (the cardholder enters the Mastercard
   card and completes Mastercard authentication on the platform's page), send `bound`, then
-  `poll(sid, "payment.method-add-await-card")` until `ACTIVE`, `FAILED` or `EXPIRED`.
+  `poll(sid, "payment.method-add-await-card")` until `ACTIVE`, `FAILED` or `EXPIRED`. On `FAILED`,
+  `data.failureCode` `PASSKEY_NOT_CREATED` means the passkey step was skipped: ask the cardholder to
+  add the card again and create a passkey, or press LINK PASSKEY when Mastercard offers the passkey
+  already on the device (needed for a new card; re-adding the same card needs only the issuer check).
 - **Mint a token**: `start_token_creation`. The cardholder confirms on EVERY mint: the reply is
   `payment.mc-action-required` → `open_url` its authentication page → send `paid` →
-  `poll(sid, "payment.await")` until `ACTIVE` or `FAILED`. The `payment_token_id` is the one on
-  `payment.mc-action-required`. In the card picker the row still says
-  `payment_brand="mastercard"`; forward that row's `carries` verbatim.
+  `poll(sid, "payment.await")` until it returns `payment.token-result` (`paid` may return it
+  directly). That card also arrives on `FAILED`: check `data.status == "ACTIVE"`. In the card picker
+  the row still says `payment_brand="mastercard"` (with `card_program="agentpay"`); forward that
+  row's `carries` verbatim.
 - **`dynamic_data_type`**: `"DSRP"` (default, a cryptogram Agenzo charges with) or `"DTVC"` (a
-  dynamic CVC in `networkToken.cvv`, for an external card form). A DTVC token cannot be charged
-  through the platform.
+  dynamic CVC in `networkToken.cvv`, for an external card form). The cvv and its
+  `dynamicDataExpiration` are only on `payment.token-result`, never on `payment.await`. A DTVC
+  token cannot be charged through the platform.
 - **Pay**: settle with that `payment_token_id`. This card cannot be charged on the direct-charge
   rail (`payment_method_id` with `direct_card_charge`), so `start_payment` alone is not enough.
 
