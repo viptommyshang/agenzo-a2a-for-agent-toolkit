@@ -197,6 +197,15 @@ A Mastercard Agent Pay card is a separate kind of Mastercard card, and it pays o
 - **Pay**: settle with that `payment_token_id`. This card cannot be charged on the direct-charge
   rail (`payment_method_id` with `direct_card_charge`), so `start_payment` alone is not enough.
 
+### Breaking change — your own idempotency key on write actions
+
+Every hotel / flight / ride / trip write action (the card action declares
+`requires: [{"field": "idempotency_key", …}]`) must carry your own `idempotency_key` in the `act`
+payload; per-item writes take one key per item (`selected_rates[]`, trip `abort` `orders[]`). A
+missing or malformed key comes back as `IDEMPOTENCY_KEY_REQUIRED`. This bridge only forwards the
+key. The rules (reuse a key only for an identical retry, a new key for every new intent) are in
+`guide()`, section IDEMPOTENCY KEYS.
+
 ### Breaking change — field names (settle a bound card directly)
 
 This example now uses the current field names, and the orchestrator accepts only these:

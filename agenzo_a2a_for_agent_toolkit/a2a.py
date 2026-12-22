@@ -151,7 +151,7 @@ def task_state(task: dict[str, Any]) -> str:
 
 # Action metadata the orchestrator already sends on each card. Preserving it lets the chat agent
 # drive **generically** (no hardcoded per-domain cheat-sheet): the payload for an action is exactly
-# the fields named in ``carries``; ``scenario`` means the action navigates to another scenario;
+# the fields named in ``carries``, plus any ``requires`` fields; ``scenario`` means the action navigates to another scenario;
 # ``capability``/``data_ref``/``callback`` describe out-of-band steps (e.g. open_url → callback).
 #
 # ``role``/``component``/``payload``/``confirm_of``/``retry_of`` matter for the orchestrator's two
@@ -163,10 +163,15 @@ def task_state(task: dict[str, Any]) -> str:
 # confirmation card that is ``{"confirm": true}`` — and the orchestrator only reads confirmation
 # from the payload, never from the action's top level). ``confirm_of``/``retry_of`` mark the action
 # as a RE-SEND rather than a new step; ``role`` tells confirm/retry apart from an ordinary action.
+#
+# ``requires``：该动作 payload 必须带、值由调用方自己给（卡片 data 里没有）的字段清单，形如
+# ``[{"field": "idempotency_key", "description": "..."}]``；逐笔写写成 ``selected_rates[].idempotency_key``
+# 这类「列表[].字段」。不投影的话模型看不到它，写动作会因缺幂等键被编排器拒掉。
 _ACTION_KEYS = (
     "id",
     "dispatch",
     "carries",
+    "requires",
     "scenario",
     "capability",
     "data_ref",
