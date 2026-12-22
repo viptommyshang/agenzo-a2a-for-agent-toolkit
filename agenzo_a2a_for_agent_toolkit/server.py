@@ -515,7 +515,8 @@ _DEFAULT_TOKEN_ORCHESTRATION = (
     "PROVIDER_NOT_CONFIGURED. Declare it ONCE, here — the settle in stage 3 reads it off the "
     "token.\n"
     "  3) CHARGE — back in THIS Booking_Session, (re)send this settle action carrying the minted "
-    "payment_token_id (NOT payment_method_id); choose the payment_token_id field per the action's "
+    "payment_token_id (NOT payment_method_id) and a NEW idempotency_key (never the key of an earlier "
+    "token-less attempt: the content changed); choose the payment_token_id field per the action's "
     "`carries`.\n"
     "EXISTING CARD IS NO EXCEPTION: if you already have or just picked a bound card (this payload "
     "carries a payment_method_id), that is NOT a reason to charge it directly — the DEFAULT is STILL "
@@ -642,9 +643,11 @@ _TOKEN_PATH_FAILURE_ADVICE = (
     "direct charge; this failure is in that path (NOT an explicit bound-card direct charge). You MAY "
     "fall back to the preauth+capture fallback rail, but that fallback is the CLIENT's EXPLICIT "
     "decision: surface this failure to the USER and only settle that way if the user explicitly "
-    "chooses it (then resend the settle action carrying the user-chosen payment_method_id). Do NOT "
-    "silently retry, and — above all — NEVER silently fall back to any platform / developer / "
-    "member DEFAULT card to settle this order."
+    "chooses it (then resend the settle action carrying the user-chosen payment_method_id and a NEW "
+    "idempotency_key: switching rail or credential is a new intent). Do NOT silently retry; a retry "
+    "of the identical create-order or settle request (e.g. after a timeout) reuses its original "
+    "idempotency_key. Above all, NEVER silently fall back to any platform / developer / member "
+    "DEFAULT card to settle this order."
 )
 
 
@@ -1055,13 +1058,40 @@ async def act(session_id: str, component: str, action: str, payload: dict[str, A
       "select", "confirm", "poll").
     - ``payload``: read it from the chosen action, don't guess. If the action declares
       ``carries: [f1, f2, …]``, send exactly those fields copied from the card's ``data`` (or the
-      chosen list row's data). For a form ``submit``/``confirm``, send the fields present in the
-      card's ``data`` plus anything the user supplied. An action carrying a ``scenario`` navigates
+      chosen list row's data), plus any ``requires`` fields (below). For a form
+      ``submit``/``confirm``, send the fields present in the card's ``data`` plus anything the user
+      supplied. An action carrying a ``scenario`` navigates
       to that scenario; an action with ``capability:"open_url"`` needs ``open_url`` on the URL at
       its ``data_ref`` then its ``callback`` id. If a ``carries`` field's value is shown as a short
       handle like ``@tok3`` (a context-saving stand-in for a long opaque token), pass that ``@tok3``
       back VERBATIM — the bridge restores the real token before sending; never try to recover or
       re-query the real value.
+    - ``requires`` / IDEMPOTENCY KEY: if the chosen action declares ``requires: [{field, …}]``, the
+      payload MUST include every listed field and YOU supply the value (it is not in the card's
+      ``data``; don't ask the user for it). The hotel / flight / ride / trip write actions (order
+      confirm, pay, 3DS resume, cancel, change, refund, …) all list ``idempotency_key``: put your own
+      key at the top level of the payload (a string of 1-128 visible ASCII characters; generate a
+      fresh UUID for each new intent, while a retry of the same intent reuses its original key).
+      Per-item writes take one key in EVERY item instead: ``selected_rates[]`` (each selected rate
+      carries its own ``idempotency_key``, even when the same rate is picked twice) and the trip
+      ``abort`` action's ``orders[]`` (one ``{order_id, idempotency_key}`` per cart order,
+      ``order_id`` copied from the card's ``data.orders``). For these write actions you generate and
+      manage the keys; the server never generates, derives or rewrites them. Rules: (1) one key per
+      business intent (one booking, one payment attempt, one cancellation, …); (2) to retry the same
+      intent (e.g. after a timeout), resend the same key with exactly the same content; (3) a new
+      intent needs a new key: rebooking after a cancellation, changing any field, paying after the
+      order is created, resuming after 3DS, and each room of a multi-room selection; (4) the same
+      key with the same content returns the first result, even if that order has since been
+      cancelled; (5) reusing an old key with changed content has an undefined result (the first
+      result, or ``IDEMPOTENCY_CONFLICT``), so don't do it; (6) keys must be unique within your
+      integration: never share one across end users or across orders; (7) keys never expire.
+      Errors (the error card's ``data.upstream_code``): ``IDEMPOTENCY_KEY_REQUIRED`` means the key
+      was missing or malformed and that write was not sent: add a valid key and resend the same
+      action. ``IDEMPOTENCY_CONFLICT`` means that key was already used with different content:
+      generate a NEW key for the changed request and resend. Full text: ``guide()``, section
+      IDEMPOTENCY KEYS. Payment and token-mint sub-flows (``start_payment``,
+      ``start_token_creation`` and their cards) take no key from you, and the ``checkout`` tool
+      makes and keeps its own key.
 
     USER CHOOSES — never auto-select. When the current card offers a CHOICE (a list with multiple
     rows, or several options: hotels, room types, room rates, flight offers, vehicle classes, payment
@@ -1811,10 +1841,11 @@ async def checkout_status(task_id: str, member_id: str = "") -> dict[str, Any]:
     return _result(sid, status, raw)
 
 
-# Domain-AGNOSTIC driving law. It never names a specific domain, component, action or field, so it
-# does NOT drift when the orchestrator's schemas change (renamed scenarios/components, new domains).
-# The concrete "what to send next" always comes from each card the orchestrator returns (component +
-# actions[].id + actions[].carries) and from the live scenario catalog appended by guide().
+# 领域无关的驾驶法则。只在举例时点名具体领域、组件或字段（如 IDEMPOTENCY KEYS 一节的
+# hotel / flight / ride / trip、``selected_rates[]``、``orders[]``），具体动作仍以卡片为准：
+# 「下一步发什么」始终来自编排器返回的每张卡（component + actions[].id + actions[].carries /
+# requires）和 guide() 追加的实时场景目录，所以编排器 schema 变化（场景 / 组件改名、新增领域）时
+# 这段文字不会跑偏。
 _GUIDE_GENERIC = """\
 Agenzo A2A card driver — how to drive ANY booking (domain-agnostic)
 ===================================================================
@@ -1844,7 +1875,13 @@ THE LOOP
 
 BUILDING THE PAYLOAD — read it from the card, do not guess
   • An action may declare `carries: [f1, f2, …]`  ->  payload = EXACTLY those fields, copied from the
-    card's `data`. For a list-row action (in `item_actions`), copy them from the chosen row's data.
+    card's `data`, plus any `requires` fields (next bullet). For a list-row action (in
+    `item_actions`), copy them from the chosen row's data.
+  • An action may also declare `requires: [{field, description}, …]`  ->  the payload MUST include
+    every listed field, and YOU supply the value (it is not in the card's `data`; never ask the user
+    for it). Today that is the write actions' `idempotency_key` (see IDEMPOTENCY KEYS below). A
+    field written `<list>[].<name>` (e.g. `selected_rates[].idempotency_key`) goes into EVERY item
+    of that list.
   • A form card (kind="form") `submit`/`confirm`  ->  payload = the fields present in the card's
     `data` (already-prefilled values) PLUS every field the user has ALREADY stated anywhere in the
     conversation (e.g. traveler/guest name, phone, email — even if the card didn't prefill them).
@@ -1857,6 +1894,44 @@ BUILDING THE PAYLOAD — read it from the card, do not guess
     open the URL at the card's `data[<data_ref>]` via open_url(...), have the user finish, then send
     the action's `callback` id (carrying whatever it lists). Poll any `*-await` card with
     poll(session_id, component) until `data.status == "ACTIVE"` (or another terminal state).
+
+IDEMPOTENCY KEYS — write actions need YOUR idempotency_key
+  Scope: every action whose `requires` lists `idempotency_key` — the hotel / flight / ride / trip
+  write actions (order confirm, pay, 3DS resume, cancel, change, refund, …). Actions that do not list
+  it need no key from you, including the payment and token-mint sub-flows (`start_payment`,
+  `start_token_creation` and their cards). The `checkout` tool (merchant checkout) generates and
+  keeps its own key, so never pass one there.
+  For these write actions you generate and manage the keys; the server never generates, derives or
+  rewrites them. Send the key at the top level of the payload as `idempotency_key`: a string of
+  1-128 visible ASCII characters, no spaces (generate a fresh UUID for each new intent, while a
+  retry of the same intent reuses its original key). Per-item writes take one key per item instead:
+    • `selected_rates[]` (multi-room selection): every selected rate carries its own
+      `idempotency_key`, even when the same rate is picked twice.
+    • `orders[]` (trip `abort`): one item `{order_id, idempotency_key}` per cart order, with
+      `order_id` copied from the card's `data.orders`.
+  Rules:
+    1. One key per business intent (one booking, one payment attempt, one cancellation, and so on).
+    2. To retry the same intent (for example after a timeout), resend the same key with exactly the
+       same content.
+    3. A new intent needs a new key: rebooking after a cancellation, changing any field, paying after
+       the order is created, resuming after 3DS, and each room of a multi-room selection.
+    4. The same key with the same content returns the first result, even if that order has since
+       been cancelled.
+    5. Reusing an old key with changed content has an undefined result (the first result, or
+       `IDEMPOTENCY_CONFLICT`). Don't do it.
+    6. Keys must be unique within your integration: never share one across end users or across
+       orders. Use a UUID.
+    7. Keys never expire.
+  Errors (the error card's `data.upstream_code`):
+    • `IDEMPOTENCY_KEY_REQUIRED` — the key was missing or malformed and that write was not sent. Add a
+      valid `idempotency_key` (to every item for per-item writes, keeping the keys you already sent
+      for the other items) and resend the same action. A trip `abort` cannot be resent: the trip is
+      already cleared. If its `trip.result` lists an order with
+      `release_reason=IDEMPOTENCY_KEY_REQUIRED`, cancel that order on its own with the cancel action
+      of that domain's order-detail card (e.g. `hotel.order-detail#cancel-order`), carrying a NEW
+      `idempotency_key`.
+    • `IDEMPOTENCY_CONFLICT` — that key was already used with different content. Generate a NEW key
+      for the changed request and resend; only an identical retry may reuse a key.
 
 OPAQUE TOKEN HANDLES — @tokN values are USABLE AS-IS (never try to "recover" the real token)
   Long opaque tokens (the big blobs some cards carry) are shown to you as SHORT HANDLES like
@@ -2097,7 +2172,8 @@ TRIP AGGREGATE PAYMENT — settle a whole cart of locked orders in ONE charge (t
     direct_card_charge=true → settles via one batch-level 3DS.
   • The trip session and the token-mint payment session MUST share the same member_id, else the token
     and the group belong to different users and the charge is refused. If a settle is refused for a
-    token/order mismatch, the token wasn't bound to THIS pg_… — re-mint with order_id=<pg_…> and retry.
+    token/order mismatch, the token wasn't bound to THIS pg_… — re-mint with order_id=<pg_…>, then
+    settle again with the new payment_token_id and a NEW idempotency_key on the confirm.
 
 RIDES — resolve on the client BEFORE submitting a ride search
   • The ride backend does NOT geocode. Resolve BOTH pickup and dropoff with resolve_location(addr)
