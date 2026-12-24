@@ -1399,6 +1399,7 @@ async def start_token_creation(
     provider_id: str | None = None,
     token_credential: str = "",
     dynamic_data_type: str = "",
+    currency: str = "",
 ) -> dict[str, Any]:
     """Mint a REUSABLE Network_Token in an INDEPENDENT payment session (create-token scenario).
 
@@ -1464,11 +1465,18 @@ async def start_token_creation(
         直接付" → TAVV (a cryptogram Agenzo itself uses to charge: hotel / flight / ride orders,
         charge-by-token). Never put the words DAVV / TAVV in the question. One type per token; mint
         again for the other.
-    AMOUNT IS IN US DOLLARS ONLY (there is no currency option). If the user gave no amount, ask ONLY for
+    AMOUNT IS IN US DOLLARS ONLY. If the user gave no amount, ask ONLY for
     the amount and say it is in dollars, e.g. "要生成多少美元的？". If the user names another currency
     (e.g. "100港币"), tell them that for now the token can only be made in US dollars and ask for a
     dollar amount; do NOT convert it with an exchange rate yourself. Whenever you mention the amount
     to the user (question, confirmation, result), include "美元" (US dollars).
+    ``currency`` (optional) is the ISO 4217 code sent with the amount. Leave it empty by default: the
+    request is then identical to before and the orchestrator assumes US dollars. Pass ``"USD"`` when the
+    server answers the mint with a text question such as "What currency should this be in?" instead of
+    a card — some deployments require the currency in the structured submit, and answering that
+    question with ``send_message`` free text does NOT work (the reply is misrouted and no token is
+    minted). It is NEVER a way to mint in another currency: only ``USD`` is supported, so do not pass
+    anything else.
     RAIL PRIORITY (see the guide's THREE SETTLEMENT RAILS): ``network_token`` is the DEFAULT for a
     user who states no preference. Pass ``gateway_token`` whenever the user ASKS for a 'gateway token'
     / silent / unattended / virtual-card payment, and also when the card has NO network token (a
@@ -1637,6 +1645,12 @@ async def start_token_creation(
         # create-token a2a_input_schema 一致；空 = 不声明，由编排器/平台落缺省 TAVV。
         if dynamic_data_type:
             submit_payload["dynamic_data_type"] = dynamic_data_type
+        # 币种：只在调用方显式给了才上送，空 = 不声明（报文与改前逐字一致，编排器按美元处理）。生产的
+        # create-token 在入口 submit 缺 currency 时会用文字追问币种，而 send_message 文字在支付子流程里会被
+        # 误路由、令牌建不出来，所以需要一条结构化入口把币种带进 submit。字段名与 base 的 payment.token-setup
+        # 的可选字段 ``currency`` 一致。
+        if currency:
+            submit_payload["currency"] = currency
         status, raw = await bridge.send_action(
             _ctx(sid),
             "payment.token-setup",

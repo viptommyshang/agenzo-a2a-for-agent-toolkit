@@ -67,12 +67,32 @@ class DynamicDataTypeTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("issued by the card network", doc)
         self.assertIn("just ONE", doc)
 
-    def test_there_is_no_currency_parameter(self) -> None:
-        self.assertNotIn("currency", inspect.signature(server.start_token_creation).parameters)
+    def test_currency_is_an_optional_parameter_defaulting_to_empty(self) -> None:
+        param = inspect.signature(server.start_token_creation).parameters.get("currency")
+        self.assertIsNotNone(param)
+        self.assertEqual(param.default, "")
 
-    async def test_no_currency_key_is_ever_sent(self) -> None:
+    async def test_currency_key_is_not_sent_unless_given(self) -> None:
+        # 不传 currency 时报文与改前逐字一致（测试 / 沙盒环境不追问币种，不能因为这个改动变样）。
         token = await server.start_token_creation(amount_cents=10000, member_id="m-davv", dynamic_data_type="DAVV")
         self.assertNotIn("currency", self._payload(token["session_id"]))
+
+    async def test_blank_currency_is_treated_as_not_given(self) -> None:
+        token = await server.start_token_creation(amount_cents=10000, member_id="m-davv", currency="")
+        self.assertNotIn("currency", self._payload(token["session_id"]))
+
+    async def test_currency_is_forwarded_in_the_structured_submit(self) -> None:
+        token = await server.start_token_creation(amount_cents=27648, member_id="m-davv", currency="USD")
+        self.assertEqual(
+            self._payload(token["session_id"]),
+            {"amount_cents": 27648, "recipient_name": "", "recipient_account": "", "currency": "USD"},
+        )
+
+    def test_docstring_explains_when_to_pass_currency(self) -> None:
+        doc = inspect.getdoc(server.start_token_creation) or ""
+        self.assertIn("``currency`` (optional)", doc)
+        self.assertIn("What currency should this be in?", doc)
+        self.assertIn("only ``USD`` is supported", doc)
 
     def test_docstring_says_dollars_only_and_forbids_conversion(self) -> None:
         doc = inspect.getdoc(server.start_token_creation) or ""
