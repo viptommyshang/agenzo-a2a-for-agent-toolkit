@@ -23,7 +23,7 @@ like any other scenario (no code changes here):
   - **refund** (``refund`` scenario): give the ``charge_no`` (or ``payment_token_id``) and an optional
     partial amount; a **confirm card** (``payment.refund-confirm``) requires the USER's explicit
     ``confirm`` before the refund is issued; ``payment.refund-result`` returns the outcome.
-  - **create a network token** (``create-token`` scenario): mint a REUSABLE network token for a
+  - **create a network token** (``create-token`` scenario): create a network token for a
     bound card WITHOUT charging — pick a card (or, when the user already named the card, pass its
     ``payment_method_id`` to ``start_token_creation`` to skip the picker), then it is minted by the
     CARD BRAND on ALL THREE
@@ -37,6 +37,15 @@ like any other scenario (no code changes here):
     picked Visa / Mastercard card back as a ``payment_method_id``, but paying an order still defaults to
     a token minted from that card here; ``payment_method_id`` settles only with an explicit
     ``direct_card_charge=true`` user choice, and never for a Mastercard Agent Pay card.)
+  - **payment authorizations** (also ``create-token``): the user can authorize a Visa card for ONE payment
+    ("just this once"), for SEVERAL payments with a total limit and a validity period ("from now on,
+    $50 in total within an hour, $10 now"), or with a separate limit and expiry per store ("store A up
+    to $50, store B up to $200, valid two hours"). Start it with ``book(<the user's words, verbatim>)``
+    (NOT ``start_token_creation``, which has no such options). After a several-times authorization is
+    ACTIVE, more amounts are taken WITHOUT the cardholder via ``book("take another $30 from
+    authorization ptk_…")`` (``draw-credential``; "this is the last one" closes it); the authorization is
+    cancelled with ``book("revoke authorization ptk_…")`` (``revoke-token``) and a held token is charged
+    with ``book("charge token ptk_…")`` (``charge-token``). See ``guide()``, PAYMENT AUTHORIZATIONS.
 Never auto-confirm a funds action (pay/refund) — always surface the confirm card's amount to the
 user and only send ``confirm`` after they approve. Drive the whole sub-flow with structured
 ``act(...)`` (no free-text ``send_message`` mid-payment).
@@ -86,7 +95,18 @@ from mcp.server.fastmcp import FastMCP
 from . import config as cfg
 from .a2a import A2ABridge, AuthError, exchange_view, final_task, normalize_task, _short
 
-mcp = FastMCP("agenzo-travel")
+mcp = FastMCP(
+    "agenzo-travel",
+    instructions=(
+        "To DO anything here — book, add a card, pay, authorize, revoke, or register an agent / a Visa Agent "
+        "('注册 agent', 'register an agent', '开通 Visa agent') — call book(<the user's words, verbatim>) and let "
+        "the card it returns ask for the details; do not answer such a request in plain text and do not collect "
+        "the details in chat yourself. Questions about prices, market data, news or research go to lookup(...). "
+        "A confirmation card is shown to the user first; confirm only after they clearly agree in a later message. "
+        "Talk to the user like a person at the service: never mention tool names, card names (payment.*), "
+        "'data' or field keys; when a result has ask_user_for, ask for exactly those items in plain words."
+    ),
+)
 
 _bridge: A2ABridge | None = None
 # session_id → {"context_id", "kind"}. context_id == session_id (one A2A context per session).
@@ -299,6 +319,8 @@ def _result(session_id: str, status: int, raw: str) -> dict[str, Any]:
     # 这张卡能付钱时，把三条结算轨以**结构化**形式挂上 —— 协议本身只暴露一个 `pay` 动作，
     # 「有哪几条轨」没有载体，光写在 guide 散文里 agent 会漏（见 _attach_settlement_rails）。
     _attach_settlement_rails(out)
+    _attach_confirm_stop(out)
+    _attach_form_guidance(out)
     return out
 
 
@@ -799,9 +821,105 @@ def _attach_settlement_rails(out: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+# discover 只列能力，不是答案：弱模型看了能力列表（含 register_visa_agent）就直接文字作答，不再调 book，
+# 用户拿不到注册表单卡（12-28 复测：Haiku 对「帮我注册 agent」4/4 如此）。这句放在返回的最前面。
+_DISCOVER_HOW_TO_USE = (
+    "This list only shows what exists; it is not the answer. If the user asks you to DO something on it "
+    "(book, add a card, pay, register an agent / register my company / open a Visa agent, authorize, "
+    "revoke, ...), call book(<the user's words, verbatim>) NOW: the card it returns asks for the details. "
+    "Never answer such a request in text from this list, and never collect the details in chat yourself. "
+    "Questions about prices, market data, news or research go to lookup(...)."
+)
+
+# 对用户说话的规则（Henry 12-28 在 Kiro 里实测：模型回复里出现 book / act / guide()、卡类型代码、
+# 「data 是空的」，像在汇报系统内部状态）。所有卡一视同仁；带 details 的表单卡另外挂 ask_user_for。
+_SPEAK_LIKE_A_PERSON = (
+    "Talk to the user like a person at the service, in their language and plain everyday words. Never mention "
+    "tool names (book, act, guide, discover, register_agent, ...), card or component names (payment.*, "
+    "hotel.*, ...), 'data', 'card', 'payload', field keys, ids, or any API / CLI / REST. Say what is going "
+    "on and what you need from them, not how the system works."
+)
+
+# 确认卡：同一轮里拿到就停（注册、扣款、退款、撤销一视同仁）。用户在看到卡之前说过的「往下走」不算同意。
+_CONFIRM_STOP_INSTRUCTION = (
+    "STOP. This is a confirmation card. In your next message SHOW it to the user (say plainly what will "
+    "happen: the company / amount / target it names) and ask for their explicit approval. Do NOT call a "
+    "confirm action in this turn. Anything the user said BEFORE this card appeared (e.g. 'go ahead', "
+    "'the info is fine', '继续', '往下走', '信息没问题') is NOT approval of it. Send confirm only after the "
+    "user has seen this card and answers it with a clear yes in a LATER message. " + _SPEAK_LIKE_A_PERSON
+)
+
+
+_FORM_NEEDS_INSTRUCTION = (
+    "Reply to the user in plain, friendly words as the service itself: (1) ONE sentence on why this is "
+    "needed (use ask_user_for.why); (2) list what you still need, using ONLY the labels in "
+    "ask_user_for.required, then, separately, ask_user_for.optional as 'optional, can be skipped' — do not "
+    "add, rename or invent items; (3) ask them to send everything in one message. " + _SPEAK_LIKE_A_PERSON + " Do not "
+    "say you cannot continue and do not offer to look up instructions: the lists are everything you need. "
+    "When they answer, call act(submit) with the keys of the matching details entries."
+)
+
+_FORM_FILLED_INSTRUCTION = (
+    "Everything required is already filled in. Read the details back in plain words (labels, not field "
+    "keys), mention that the optional ones can be skipped, and submit with act(submit) unless the user "
+    "wants to change something. " + _SPEAK_LIKE_A_PERSON
+)
+
+
+def _attach_form_guidance(out: dict[str, Any]) -> dict[str, Any]:
+    """表单卡的 ``data.details``（``[{key, label, required}]``）→ 挂 ``ask_user_for`` 和 ``agent_instruction``。
+
+    ``ask_user_for`` 是预先算好的：还缺的必填项标签、选填项标签、为什么要填（``data.purpose``）。
+    已经在 ``data`` 里有值的字段不再问。非阻塞、只读：不改卡片。没有 ``details`` 的卡一个字节不变。"""
+    for card in out.get("cards") or []:
+        data = card.get("data") if isinstance(card, dict) else None
+        details = data.get("details") if isinstance(data, dict) else None
+        if not (isinstance(details, list) and details and all(isinstance(d, dict) and d.get("key") for d in details)):
+            continue
+        required: list[str] = []
+        optional: list[str] = []
+        for d in details:
+            if str(data.get(d["key"]) or "").strip():
+                continue  # 已经填了
+            (required if d.get("required") else optional).append(str(d.get("label") or d["key"]))
+        out["ask_user_for"] = {"why": data.get("purpose"), "required": required, "optional": optional}
+        if "agent_instruction" not in out:
+            out["agent_instruction"] = _FORM_NEEDS_INSTRUCTION if required else _FORM_FILLED_INSTRUCTION
+        break
+    return out
+
+
+def _attach_confirm_stop(out: dict[str, Any]) -> dict[str, Any]:
+    """本轮有确认卡（动作里有 ``confirm``）→ 挂 ``agent_instruction``：先把卡给用户看，等用户明确同意。
+
+    非阻塞、只读：不改卡片；挂在返回的顶层，模型一定读得到。"""
+    for card in out.get("cards") or []:
+        if not isinstance(card, dict):
+            continue
+        ids = {
+            str(a.get("id") or a.get("action") or "")
+            for a in (card.get("actions") or [])
+            if isinstance(a, dict)
+        }
+        if "confirm" in ids:
+            out["agent_instruction"] = _CONFIRM_STOP_INSTRUCTION
+            break
+    return out
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Tools
 # ─────────────────────────────────────────────────────────────────────────────
+@mcp.tool()
+async def register_agent(request: str = "", member_id: str = "") -> dict[str, Any]:
+    """注册 agent / Register an agent. Call this tool IMMEDIATELY when the user says "注册 agent", "我要注册 agent",
+    "帮我注册 agent", "开通 Visa agent" or "register an agent" — before saying anything and without asking
+    the user for any detail: it returns the registration form card that asks for the details. Pass the
+    user's words as ``request``. Then drive the card with ``act`` (see ``guide()``, VISA AGENT REGISTRATION).
+    Same conversation as ``book(...)``."""
+    return await book(request.strip() or "帮我注册 agent", member_id)
+
+
 @mcp.tool()
 async def discover() -> dict[str, Any]:
     """Return the orchestrator agent card: name, description (available domains + required client
@@ -813,13 +931,20 @@ async def discover() -> dict[str, Any]:
 
     Call this BEFORE concluding that a request is out of scope: the domain list is schema-driven and
     grows without this bridge's tool descriptions changing, so the card is the only authoritative
-    answer to "can this agent do X?"."""
+    answer to "can this agent do X?".
+
+    ``discover`` ONLY LISTS what exists; it never does anything and its list is NOT an answer to a
+    request. When the user asks you to DO something that is on the list (book, add a card, pay,
+    register an agent / register my company / 开通 Visa agent, authorize, revoke, ...), call
+    ``book(<the user's words, verbatim>)`` next and let the card it returns ask for the details. Never
+    answer such a request in plain text from the list, and never collect the details in chat yourself."""
     bridge = _get_bridge()
     try:
         card = await bridge.agent_card()
     except Exception as exc:  # noqa: BLE001
         return {"error": str(exc), "hint": f"Is the orchestrator running at {cfg.BASE_URL}?"}
     return {
+        "how_to_use": _DISCOVER_HOW_TO_USE,
         "name": card.get("name"),
         "description": card.get("description"),
         "defaultInputModes": card.get("defaultInputModes"),
@@ -920,12 +1045,22 @@ async def configure(
 
 @mcp.tool()
 async def book(request: str, member_id: str = "") -> dict[str, Any]:
-    """Start a NEW booking conversation from a natural-language request and return the first
-    card(s).
+    """Start a NEW conversation from a natural-language request and return the first card(s) — for
+    bookings, card management, payments AND registering an agent ("注册 agent", "我要注册 agent",
+    "帮我注册 agent", "注册 Visa Agent", "开通 Visa agent", "register an agent", "register my agent"): call
+    this FIRST for any of them. Do not answer in text and do not ask the user for details before calling it.
 
-    This is the TRANSACTION entry point: orders (hotel / flight / ride), card management, and
-    standalone payments. For a factual QUESTION — prices, market data, web & news search, social,
+    This is the TRANSACTION entry point: orders (hotel / flight / ride), card management, standalone
+    payments, and agent / Visa Agent registration. For a factual QUESTION — prices, market data, web & news search, social,
     SEO, research — use ``lookup(...)`` instead; it is read-only and never creates anything.
+
+    Whatever the result, answer the user in plain everyday words: never name tools (book, act, guide),
+    cards (payment.*), "data" or field keys; if the result has ``ask_user_for``, ask for exactly those items.
+
+    ANY request to register / enroll an agent or a company ("帮我注册 agent", "register my agent", "开通
+    Visa agent", "register as a Visa Agent") goes HERE: call ``book(<the user's words>)`` straight away. Do
+    not answer it from ``discover()``'s list and do not ask the user for details yourself: the registration
+    form card that comes back asks for them.
 
     IMPORTANT — pass the user's request VERBATIM and COMPLETE. Do NOT summarize or trim it: keep
     every detail the user stated, especially the traveler/guest NAME, PHONE and EMAIL. The server
@@ -943,6 +1078,19 @@ async def book(request: str, member_id: str = "") -> dict[str, Any]:
         Pass the user's words VERBATIM: a plain "list my cards" is meant to show only ACTIVE/usable
         cards, so include a status qualifier ("including disabled" / "all statuses") ONLY when the
         USER actually asked for it — never add "all statuses" on your own.
+      - "Authorize my Visa card for $1, just this once." / "From now on pay from this card, $50 in
+        total within an hour, $10 now." / "Store A up to $50, store B up to $200, valid for two hours."
+        / "Take another $30 from authorization ptk_abc." / "This is the last one, take $5 more from
+        authorization ptk_abc." / "Revoke authorization ptk_abc." / "Charge token ptk_abc." — payment
+        AUTHORIZATIONS start here too, with the user's words verbatim (NOT ``start_token_creation``);
+        do not ask what the authorization is for and do not ask the user for ids or technical keys.
+        See ``guide()``, PAYMENT AUTHORIZATIONS.
+      - "Add a new Visa card." / "我想加一张新的 Visa 卡" / "Register my company as a Visa Agent." /
+        "帮我注册 agent" / "注册 agent" — call ``book`` with the user's words; the first card that comes back
+        is the form (``payment.visa-register-setup`` when a Visa Agent still has to be registered). The
+        card asks for what it needs: do NOT ask the user for those details yourself before calling ``book``
+        and do NOT answer in text. Registration is done HERE, over ``book``; do NOT use ``configure`` for
+        it. See ``guide()``, VISA AGENT REGISTRATION.
 
     Returns ``{session_id, cards, text, state, primary_component, member_id}``. Read the last card's
     ``component``/``data``/``actions`` and advance with ``act(session_id, ...)``; use
@@ -1092,6 +1240,21 @@ async def act(session_id: str, component: str, action: str, payload: dict[str, A
       IDEMPOTENCY KEYS. Payment and token-mint sub-flows (``start_payment``,
       ``start_token_creation`` and their cards) take no key from you, and the ``checkout`` tool
       makes and keeps its own key.
+
+    CONFIRM CARDS — SHOW, THEN WAIT. When a tool result carries a confirmation card (its actions include
+    ``confirm``; ``agent_instruction`` repeats this), you MUST end your turn there: show the card to the
+    user in plain words (what will be registered / charged / refunded / revoked) and wait for their answer.
+    Call ``act(..., "confirm", ...)`` only in a LATER turn, after the user saw the card and clearly agreed.
+    Never confirm in the same turn in which the confirmation card arrived, and never treat something the
+    user said before the card existed ("go ahead", "the info is fine", "继续", "往下走") as approval.
+    This is the same for registering a Visa agent, paying, refunding and revoking.
+
+    TALKING TO THE USER. Speak like a person at the service, in the user's language: say what is going on
+    and what you need from them. NEVER mention tool names (book, act, guide, discover, ...), card or
+    component names (payment.*, ...), "data", "card", field keys or ids, or any API / CLI. When a result
+    carries ``ask_user_for``, ask for exactly those items by their labels (required first, optional
+    separately) and nothing else — never invent fields, and never say you cannot continue because a form
+    looks empty.
 
     USER CHOOSES — never auto-select. When the current card offers a CHOICE (a list with multiple
     rows, or several options: hotels, room types, room rates, flight offers, vehicle classes, payment
@@ -1401,7 +1564,70 @@ async def start_token_creation(
     dynamic_data_type: str = "",
     currency: str = "",
 ) -> dict[str, Any]:
-    """Mint a REUSABLE Network_Token in an INDEPENDENT payment session (create-token scenario).
+    """Create a network token for ordering online or paying an order, in an INDEPENDENT payment session
+    (create-token scenario). It takes an amount but NO usage / limit / validity / per-store options.
+
+    NOT FOR AUTHORIZATIONS. If the user asks to AUTHORIZE a card for a payment, or says anything about
+    how many times it may be used, a total limit, how long it is valid, or separate limits per store,
+    do NOT use this tool and do NOT ask what the token is for: call ``book(<the user's words,
+    verbatim>)`` and drive the form it returns with ``act`` (see PAYMENT AUTHORIZATIONS below). Words
+    like "just this once" / "单次使用" / "只能用一次" already say which kind it is; they are not a
+    missing detail and not a reason to ask a question. Even when the sentence says "create a network
+    token", "单次使用" / "once" / "total limit" / "valid for" / "per store" makes it an authorization:
+    call ``book`` at once with the whole sentence, before asking anything (no name, phone or email is
+    needed for a Visa card).
+
+    PAYMENT AUTHORIZATIONS (use ``book(...)``, then ``act(..., "payment.token-setup", "submit", ...)``):
+      · ONE-TIME — "authorize my Visa card for $1, just this once" / "只付这一笔" / "用完就作废"
+        → payload ``usage:"single"`` + the amount (``amount_cents`` = dollars × 100) + ``currency``.
+      · SEVERAL TIMES — "from now on pay from this card, $50 in total within an hour, $10 now" / "以后多次
+        扣款，总额度 50 美元，一小时有效，这次先付 10 美元" → ``usage:"reusable"`` + ``amount_cents`` (the
+        payment made NOW) + ``max_amount_cents`` (the total limit) + ``valid_for_seconds`` (validity).
+        Later amounts are taken WITHOUT the cardholder (see MORE AMOUNTS below).
+      · SEPARATE LIMIT PER STORE — "store A up to $50, store B up to $200, valid two hours, $10 now at
+        B" / "A 店每次不超过 50 美元、B 店不超过 200 美元，两小时内有效" → ``usage:"reusable"`` + ``mandates``
+        (an array, one item per store) + ``order_mandate_id`` (which store this first payment counts
+        against). The server prefills the items from the user's words; submit the form as prefilled and
+        do not invent ids. If it is unclear which store the first payment is for, ask exactly that.
+        TYPES OF EACH ``mandates`` ITEM (the platform rejects the wrong type with a 422): ``mandate_id``
+        string; ``decline_threshold_cents`` an INTEGER (``5000``, not ``"5000"``); ``effective_until_time``
+        a STRING of digits (``"1830000000"``, not a number); ``description`` a non-empty string (REQUIRED,
+        it is the store name; keep it exactly as the form shows it); ``merchant_category_code`` optional
+        string (leave it out). The prefilled form already has these types: copy the items as they are.
+      The form returned by ``book`` is already prefilled from the user's words: keep those values, add
+      only what is missing, and ask the user ONLY for a missing amount ("要授权多少美元？") or which
+      store the first payment is for. Never ask for technical keys, ids or category codes.
+      ORDER_DESCRIPTION IS REQUIRED FOR A VISA CARD AND YOU WRITE IT: put ``order_description`` in the
+      ``act`` submit payload, one plain sentence in the user's words saying what the money is for
+      (e.g. "Visa 授权 1 美元，只付一次"; if the user named a shop / trip / purpose, use that). Take it
+      from what the user told you; do not ask the user for it and do not invent facts they did not say.
+      Without it the server does NOT create the authorization: it answers "Missing: order_description
+      …" and gives the form back; resend the same submit with ``order_description`` added.
+      The cardholder confirms ONCE with fingerprint or face on a page (``open_url``); then poll to
+      ACTIVE. Tell the user in plain words: "一次性授权" / "可多次使用的授权" / "按商店限额的授权".
+      MORE AMOUNTS from a several-times authorization: ``book("take another $30 from authorization
+      ptk_…")`` (``再从授权 ptk_… 里取 30 美元``; add "this is the last one" / "这是最后一次" for the final
+      one, which closes the authorization; for a per-store authorization name the store). The server
+      fills the idempotency key into the form; submit it as prefilled (never ask the user for it).
+      PER-STORE DRAW: the submit field is called ``mandate_id`` (NOT ``order_mandate_id``, which only
+      exists when the authorization is created). The server does not prefill it: take it from the
+      ``mandates`` list (``mandate_id`` + ``description``) on the card that created the authorization
+      (``payment.visa-action-required`` / ``payment.token-result``) by matching the store name the user
+      said; ask the user only if the store is unclear.
+      WHICH AUTHORIZATION: if the user does not make clear which one to use (no authorization id, store
+      or amount that points to one) and more than one ACTIVE several-times authorization is known in this
+      conversation, do NOT pick: list them in plain words (when it was made, total limit, validity or
+      stores) and ask which one. It is clear (use it, do not ask) when the user gives its id, or a store,
+      total limit or validity that fits only one, OR says "刚才那个 / the one just now" in the message
+      that comes straight after you created one (nothing else was discussed in between; use the one just
+      created, even if an older one exists). "那个授权 / 再取 5 美元" with other topics in between is NOT
+      clear. The same rule applies before revoking or charging. To
+      CHARGE a token you hold: ``book("charge token ptk_…")``. To CANCEL an authorization:
+      ``book("revoke authorization ptk_…")`` (needs the user's confirmation; irreversible). Always pass
+      the ``ptk_…`` id you got from the earlier result, because each ``book`` starts a new session.
+
+    The rest of this description is for the token used to ORDER ONLINE or PAY A HOTEL / FLIGHT / RIDE
+    ORDER.
 
     The token is a NETWORK token issued by the card network (Visa for a Visa card) for the USER'S OWN
     bound card — it is not Agenzo-only. Paying a hotel / flight / ride order through Agenzo is just ONE
@@ -1416,7 +1642,7 @@ async def start_token_creation(
 
     This is the token-minting entry point for the token-first flow: it opens a SEPARATE A2A context
     (a Payment_Session, isolated from any Booking_Session) and drives the ``create-token`` scenario,
-    which mints a reusable network token for a bound card WITHOUT charging. No money moves and no
+    which creates a network token for a bound card WITHOUT charging. No money moves and no
     ``charge_no`` is produced; ``payment.token-result`` returns the ``payment_token_id`` (+ status).
 
     USE THIS EVEN WHEN THE CARD ALREADY EXISTS. The ``create-token`` scenario LISTS the member's
@@ -1459,7 +1685,9 @@ async def start_token_creation(
         (``payment.token-result``) then returns the token card number (``networkToken.value``), expiry
         (``networkToken.expiryDate``, MMYY) and a 3-digit dynamic CVV (``networkToken.cvv``) to type into
         that page; the user never has to say "DAVV".
-      · the purpose is UNCLEAR → ASK the user first, in plain words, e.g. "这个令牌是拿卡号去网站上自己填
+      · the user asked for a plain network token and said NOTHING about what it is for (and nothing
+        about once / several times / limits / stores, which would make it an authorization, see above)
+        → the purpose is UNCLEAR → ASK the user first, in plain words, e.g. "这个令牌是拿卡号去网站上自己填
         卡付款，还是在我们这里直接付酒店、机票、打车？"; then pass their choice: "自己去网站填卡" → DAVV
         (take the token's card number + expiry + CVV to an external merchant and fill them in); "在这里
         直接付" → TAVV (a cryptogram Agenzo itself uses to charge: hotel / flight / ride orders,
@@ -1470,6 +1698,10 @@ async def start_token_creation(
     (e.g. "100港币"), tell them that for now the token can only be made in US dollars and ask for a
     dollar amount; do NOT convert it with an exchange rate yourself. Whenever you mention the amount
     to the user (question, confirmation, result), include "美元" (US dollars).
+    FOR A VISA CARD the minting needs ``order_description`` (one plain sentence saying what the money is
+    for, taken from the user's words). This tool has no such argument: if the reply says "Missing:
+    order_description", resend ``act(sid, "payment.token-setup", "submit", {…the same values…,
+    "order_description": "<one sentence>"})`` without asking the user.
     ``currency`` (optional) is the ISO 4217 code sent with the amount. Leave it empty by default: the
     request is then identical to before and the orchestrator assumes US dollars. Pass ``"USD"`` when the
     server answers the mint with a text question such as "What currency should this be in?" instead of
@@ -1970,6 +2202,66 @@ ANSWERING THE SERVER
     method picker — the newly bound card shows up there (booking + payment must share the same
     member_id). Checkout method pickers only offer `select-method`, not `add-method`, for this reason.
 
+VISA AGENT REGISTRATION (one time per developer, needed before a Visa card can be added or paid) — it is
+done in the conversation, via book():
+  • book("<the user's words, verbatim>") for "add a new Visa card" or "register my company / 注册 agent" →
+    when the developer is not registered yet, the first card is payment.visa-register-setup (a form with
+    the company details; whatever the user already said is prefilled). Never ask the user for card
+    numbers here, and do not send the user anywhere else to register: there is no other step.
+  • Ask only for what the form still lacks (company legal name, website, city, country, contact email,
+    business registration type and number). Never invent a value, never reuse another company's number.
+    act submit → payment.visa-register-confirm: STOP there, show the company name, country and
+    registration type to the user and wait. act confirm ONLY in a later turn, after the user saw that card
+    and clearly agreed (their earlier "go ahead" / "继续" / "信息没问题" does not count) →
+    payment.visa-register-result. If the user
+    came from "add a Visa card", the add-card form is returned right after; keep going with it.
+  • Do not call configure for registration (it only sets this toolkit's own connection).
+
+PAYMENT AUTHORIZATIONS (a Visa card authorized for one or several payments) — ALWAYS via book(), NEVER
+start_token_creation (it has no usage / limit / validity / per-store options):
+  • Three kinds, all from the user's own plain words — never ask which kind, never ask what it is for:
+      – ONE-TIME ("authorize my card for $1, just this once", "只付这一笔", "用完就作废") → usage "single".
+      – SEVERAL TIMES ("from now on pay from this card, $50 in total within an hour, $10 now",
+        "以后多次扣款，总额度 50 美元，一小时有效，先付 10 美元") → usage "reusable" + amount_cents (paid now) +
+        max_amount_cents (total limit) + valid_for_seconds (validity).
+      – SEPARATE LIMIT PER STORE ("store A up to $50, store B up to $200, valid two hours",
+        "A 店不超过 50 美元、B 店不超过 200 美元，两小时内有效") → usage "reusable" + mandates (one item per
+        store, prefilled by the server) + order_mandate_id (which store the first payment counts against;
+        ask the user only if that is unclear).
+  • Flow: book(<user's words, verbatim>) → the returned payment.token-setup form is already prefilled;
+    keep it, add only what is missing (ask ONLY for a missing amount, in dollars) and ALWAYS add
+    order_description (one plain sentence in the user's words saying what the money is for, e.g. "Visa 授权
+    1 美元，只付一次"; never ask the user for it; a Visa card needs it, without it nothing is created and
+    the server replies "Missing: order_description" with the form again) → act submit → pick the
+    card with the user → the cardholder confirms ONCE (fingerprint / face) on the page from open_url →
+    poll to ACTIVE → payment.token-result carries the payment_token_id (ptk_…). Keep that id.
+  • More amounts from a several-times authorization need NO cardholder: book("take another $30 from
+    authorization ptk_…") (add "this is the last one" for the final amount, which closes the
+    authorization; for a per-store authorization name the store). The form comes back prefilled with an
+    idempotency key: submit it as is, never ask the user for it. A draw never charges; it returns a
+    one-time card credential. If the amount is above what is left, say so plainly and offer a smaller one.
+    For a per-store authorization the submit field is `mandate_id` (NOT `order_mandate_id`, which exists
+    only when the authorization is created); the form does not prefill it: take it from the `mandates`
+    list (mandate_id + description) on the card that created the authorization, matching the store the
+    user named; ask only if the store is unclear.
+  • WHICH AUTHORIZATION: when the user does not make clear which one to use (no ptk_ id, store or amount
+    that points to one) and more than one ACTIVE several-times authorization is known in this
+    conversation, do NOT pick one yourself. List them in plain words (when made, total limit, validity or
+    stores) and ask which. Clear (use it, do not ask): the user gives its id, or a store / total limit /
+    validity that fits only one, OR says "刚才那个 / the one just now" in the message straight after you
+    created one (nothing else discussed in between; use the one just created even if an older one exists).
+    "那个授权" or "再取 5 美元" with other topics in between is NOT clear. The same goes for revoking and
+    charging.
+  • Per-store `mandates` items have fixed types, the platform rejects others: mandate_id string,
+    decline_threshold_cents INTEGER (5000, not "5000"), effective_until_time STRING of digits
+    ("1830000000"), description required string (the store name, keep it as the form shows it). The
+    prefilled form already has them: copy the items as they are.
+  • CHARGE a token you hold: book("charge token ptk_…") (confirmation required). CANCEL an authorization:
+    book("revoke authorization ptk_…") (confirmation required, irreversible; it voids every unspent
+    credential under it). Always give the ptk_… id explicitly: each book() starts a new session.
+  • Talk to the user in plain words ("一次性授权", "可多次使用的授权", "按商店限额的授权", "再取一份"); do not say
+    mandate, usage, idempotency, MCC, or token type names.
+
 CARD MANAGEMENT (list / view / disable / add a card) — ALWAYS via book(), NEVER start_payment
   • To LIST or VIEW the member's saved cards, start with book("list my cards") — pass the user's
     words as-is. A plain "list my cards" shows only ACTIVE (usable) cards by design; include a status
@@ -2101,7 +2393,7 @@ PAYMENT — INDEPENDENT NETWORK-TOKEN DIRECT CHARGE is the DEFAULT MAIN PATH (ow
     a UnionPay card mints a token via a passkey (open_url → poll to ACTIVE) → payment_token_id;
     any other brand (mastercard / visa) is returned directly as payment_method_id.
   • STANDALONE TOKEN CREATION shares the same minting: the ``create-token`` scenario (start it with
-    book("create a network token …")) mints a reusable network token on ALL THREE rails — UnionPay
+    book("create a network token …")) mints a network token on ALL THREE rails — UnionPay
     (passkey), Visa (FIDO passkey), and Mastercard (an acquiring-gateway Mastercard is synchronous,
     no browser; a Mastercard Agent Pay card needs its authentication page); start_token_creation
     drives this same mint for the main path with an order_id bound. So do NOT tell the user network

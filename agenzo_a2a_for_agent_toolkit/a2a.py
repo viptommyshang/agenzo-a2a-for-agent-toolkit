@@ -238,6 +238,11 @@ _DEFAULT_HEAVY_KEYS: frozenset[str] = frozenset(
     }
 )
 
+# Parent keys whose whole subtree is request data the caller must send back, not display prose: heavy
+# keys are NOT dropped under them. ``description`` is a hotel prose key above, but a Visa authorization's
+# ``mandates[].description`` / ``mandate.description`` is a field the platform requires on the create call.
+_HEAVY_EXEMPT_PARENTS: frozenset[str] = frozenset({"mandates", "mandate"})
+
 # Only strings this long AND made purely of token/base64 characters (no spaces/`:`, so names,
 # addresses and image URLs are excluded) are treated as opaque tokens. 64 cleanly separates the
 # ~800-char product_token from meaningful short ids (order_id/charge_no/session_id ≈ 20-30 chars).
@@ -256,20 +261,35 @@ def _project(
     mint: Callable[[str], str] | None,
     token_min_len: int,
     str_cap: int,
+    exempt: bool = False,
 ) -> Any:
-    """Recursively drop heavy keys, handle-ize opaque tokens, and optionally cap long strings."""
+    """Recursively drop heavy keys, handle-ize opaque tokens, and optionally cap long strings.
+
+    ``exempt``: inside a :data:`_HEAVY_EXEMPT_PARENTS` subtree (e.g. ``mandates``) heavy keys are kept."""
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for k, v in value.items():
-            if k in heavy_keys:
+            if k in heavy_keys and not exempt:
                 continue
             out[k] = _project(
-                v, heavy_keys=heavy_keys, mint=mint, token_min_len=token_min_len, str_cap=str_cap
+                v,
+                heavy_keys=heavy_keys,
+                mint=mint,
+                token_min_len=token_min_len,
+                str_cap=str_cap,
+                exempt=exempt or k in _HEAVY_EXEMPT_PARENTS,
             )
         return out
     if isinstance(value, list):
         return [
-            _project(v, heavy_keys=heavy_keys, mint=mint, token_min_len=token_min_len, str_cap=str_cap)
+            _project(
+                v,
+                heavy_keys=heavy_keys,
+                mint=mint,
+                token_min_len=token_min_len,
+                str_cap=str_cap,
+                exempt=exempt,
+            )
             for v in value
         ]
     if isinstance(value, str):
