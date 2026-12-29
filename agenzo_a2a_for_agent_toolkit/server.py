@@ -37,7 +37,8 @@ like any other scenario (no code changes here):
     picked Visa / Mastercard card back as a ``payment_method_id``, but paying an order still defaults to
     a token minted from that card here; ``payment_method_id`` settles only with an explicit
     ``direct_card_charge=true`` user choice, and never for a Mastercard Agent Pay card.)
-  - **payment authorizations** (also ``create-token``): the user can authorize a Visa card for ONE payment
+  - **payment authorizations** (also ``create-token``): the user can authorize a card (only one whose card-list row shows
+    ``supports_authorization: true``) for ONE payment
     ("just this once"), for SEVERAL payments with a total limit and a validity period ("from now on,
     $50 in total within an hour, $10 now"), or with a separate limit and expiry per store ("store A up
     to $50, store B up to $200, valid two hours"). Start it with ``book(<the user's words, verbatim>)``
@@ -1084,6 +1085,8 @@ async def book(request: str, member_id: str = "") -> dict[str, Any]:
         authorization ptk_abc." / "Revoke authorization ptk_abc." / "Charge token ptk_abc." — payment
         AUTHORIZATIONS start here too, with the user's words verbatim (NOT ``start_token_creation``);
         do not ask what the authorization is for and do not ask the user for ids or technical keys.
+        Only a card whose row in the card list shows ``supports_authorization: true`` can take limits,
+        several uses or mandates: if you do not know the card's row yet, list the cards first.
         See ``guide()``, PAYMENT AUTHORIZATIONS.
       - "Add a new Visa card." / "我想加一张新的 Visa 卡" / "Register my company as a Visa Agent." /
         "帮我注册 agent" / "注册 agent" — call ``book`` with the user's words; the first card that comes back
@@ -1575,9 +1578,16 @@ async def start_token_creation(
     missing detail and not a reason to ask a question. Even when the sentence says "create a network
     token", "单次使用" / "once" / "total limit" / "valid for" / "per store" makes it an authorization:
     call ``book`` at once with the whole sentence, before asking anything (no name, phone or email is
-    needed for a Visa card).
+    needed for a card that supports authorizations).
 
     PAYMENT AUTHORIZATIONS (use ``book(...)``, then ``act(..., "payment.token-setup", "submit", ...)``):
+      FIRST LOOK AT THE CARD: only a card whose row in the card list (``payment.method-list``) shows
+      ``supports_authorization: true`` takes the fields below. If the row shows ``false``, do NOT send
+      ``usage`` other than ``single``, ``max_amount_cents``, ``valid_for_seconds``, ``mandates``,
+      ``mandate``, ``order_mandate_id``, ``merchant_name`` or ``order_details``: tell the user in plain
+      words that this card cannot be authorized with limits or several uses, and offer a one-time token
+      or another card. If you do not know the row yet (no card named, or several cards), list the user's
+      cards first and read it; a ``payment_method_id`` you send with the form picks the card.
       · ONE-TIME — "authorize my Visa card for $1, just this once" / "只付这一笔" / "用完就作废"
         → payload ``usage:"single"`` + the amount (``amount_cents`` = dollars × 100) + ``currency``.
       · SEVERAL TIMES — "from now on pay from this card, $50 in total within an hour, $10 now" / "以后多次
@@ -1597,7 +1607,8 @@ async def start_token_creation(
       The form returned by ``book`` is already prefilled from the user's words: keep those values, add
       only what is missing, and ask the user ONLY for a missing amount ("要授权多少美元？") or which
       store the first payment is for. Never ask for technical keys, ids or category codes.
-      ORDER_DESCRIPTION IS REQUIRED FOR A VISA CARD AND YOU WRITE IT: put ``order_description`` in the
+      ORDER_DESCRIPTION IS REQUIRED FOR A CARD WHOSE ROW SHOWS ``supports_authorization: true``, AND YOU
+      WRITE IT: put ``order_description`` in the
       ``act`` submit payload, one plain sentence in the user's words saying what the money is for
       (e.g. "Visa 授权 1 美元，只付一次"; if the user named a shop / trip / purpose, use that). Take it
       from what the user told you; do not ask the user for it and do not invent facts they did not say.
@@ -1698,7 +1709,7 @@ async def start_token_creation(
     (e.g. "100港币"), tell them that for now the token can only be made in US dollars and ask for a
     dollar amount; do NOT convert it with an exchange rate yourself. Whenever you mention the amount
     to the user (question, confirmation, result), include "美元" (US dollars).
-    FOR A VISA CARD the minting needs ``order_description`` (one plain sentence saying what the money is
+    FOR A CARD WHOSE ROW SHOWS ``supports_authorization: true`` the minting needs ``order_description`` (one plain sentence saying what the money is
     for, taken from the user's words). This tool has no such argument: if the reply says "Missing:
     order_description", resend ``act(sid, "payment.token-setup", "submit", {…the same values…,
     "order_description": "<one sentence>"})`` without asking the user.
@@ -2217,8 +2228,14 @@ done in the conversation, via book():
     came from "add a Visa card", the add-card form is returned right after; keep going with it.
   • Do not call configure for registration (it only sets this toolkit's own connection).
 
-PAYMENT AUTHORIZATIONS (a Visa card authorized for one or several payments) — ALWAYS via book(), NEVER
+PAYMENT AUTHORIZATIONS (a card whose card-list row shows supports_authorization: true, authorized for one or
+several payments) — ALWAYS via book(), NEVER
 start_token_creation (it has no usage / limit / validity / per-store options):
+  • Look at the card first: only a card whose row in the card list shows supports_authorization: true takes
+    usage / limits / mandates / order_description. For a card whose row shows false, send none of those
+    (usage may only be "single"), tell the user in plain words that this card cannot be authorized with
+    limits or several uses, and offer a one-time token or another card. Not sure which card? List the
+    user's cards first and read the row; a payment_method_id in the form picks the card.
   • Three kinds, all from the user's own plain words — never ask which kind, never ask what it is for:
       – ONE-TIME ("authorize my card for $1, just this once", "只付这一笔", "用完就作废") → usage "single".
       – SEVERAL TIMES ("from now on pay from this card, $50 in total within an hour, $10 now",
@@ -2231,7 +2248,7 @@ start_token_creation (it has no usage / limit / validity / per-store options):
   • Flow: book(<user's words, verbatim>) → the returned payment.token-setup form is already prefilled;
     keep it, add only what is missing (ask ONLY for a missing amount, in dollars) and ALWAYS add
     order_description (one plain sentence in the user's words saying what the money is for, e.g. "Visa 授权
-    1 美元，只付一次"; never ask the user for it; a Visa card needs it, without it nothing is created and
+    1 美元，只付一次"; never ask the user for it; a card with supports_authorization: true needs it, without it nothing is created and
     the server replies "Missing: order_description" with the form again) → act submit → pick the
     card with the user → the cardholder confirms ONCE (fingerprint / face) on the page from open_url →
     poll to ACTIVE → payment.token-result carries the payment_token_id (ptk_…). Keep that id.

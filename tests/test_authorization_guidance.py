@@ -44,7 +44,7 @@ class AuthorizationGuidanceTest(unittest.TestCase):
     def test_order_description_is_taken_from_the_users_words_not_asked(self) -> None:
         """Visa 授权缺 order_description 时服务端不建令牌（2026-12-25 Henry 实测）：说明里要写清调用方自己从原话取。"""
         doc = inspect.getdoc(server.start_token_creation) or ""
-        self.assertIn("ORDER_DESCRIPTION IS REQUIRED FOR A VISA CARD", doc)
+        self.assertIn("ORDER_DESCRIPTION IS REQUIRED FOR A CARD WHOSE ROW SHOWS", doc)
         self.assertIn("do not ask the user for it", doc)
         self.assertIn('"Missing: order_description', doc)
         self.assertIn("resend", doc)
@@ -85,3 +85,43 @@ class AuthorizationGuidanceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AuthorizationCapabilityGuidanceTest(unittest.TestCase):
+    """没走 Visa 授权路径的卡（卡列表行 supports_authorization 为 false）不能被说明引导去传限额 / mandate。"""
+
+    def _texts(self) -> dict[str, str]:
+        guide = server._GUIDE_GENERIC.split("PAYMENT AUTHORIZATIONS", 1)[1].split("CARD MANAGEMENT", 1)[0]
+        return {
+            "module": server.__doc__ or "",
+            "book": inspect.getdoc(server.book) or "",
+            "start_token_creation": inspect.getdoc(server.start_token_creation) or "",
+            "guide": guide,
+        }
+
+    def test_every_authorization_text_tells_the_model_to_check_the_card_row_first(self) -> None:
+        for name, text in self._texts().items():
+            self.assertIn("supports_authorization", text, name)
+        self.assertIn("FIRST LOOK AT THE CARD", self._texts()["start_token_creation"])
+        self.assertIn("Look at the card first", self._texts()["guide"])
+
+    def test_a_false_row_gets_no_authorization_fields(self) -> None:
+        for name in ("start_token_creation", "guide"):
+            text = " ".join(self._texts()[name].split())
+            self.assertIn("a one-time token or another card", text, name)
+            for field in ("max_amount_cents", "mandates") if name == "start_token_creation" else ("limits", "mandates"):
+                self.assertIn(field, text, name)
+
+    def test_the_new_wording_never_names_internal_rails(self) -> None:
+        """只查本次新写的两段（其余说明里本来就有「结算轨」等既有用词，不在此列）。"""
+        import re
+
+        pattern = re.compile(r"\bevo\b|\brail\b|fallback|\bvic\b", re.IGNORECASE)
+        start = self._texts()["start_token_creation"]
+        guide = self._texts()["guide"]
+        blocks = {
+            "FIRST LOOK": start.split("FIRST LOOK AT THE CARD", 1)[1].split("ONE-TIME", 1)[0],
+            "guide": guide.split("Look at the card first", 1)[1].split("Three kinds", 1)[0],
+        }
+        for name, text in blocks.items():
+            self.assertIsNone(pattern.search(text), f"{name}: 内部词外露")
