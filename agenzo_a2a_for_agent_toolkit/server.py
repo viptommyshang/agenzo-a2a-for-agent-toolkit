@@ -1092,10 +1092,18 @@ async def act(session_id: str, component: str, action: str, payload: dict[str, A
       IDEMPOTENCY KEYS. Payment and token-mint sub-flows (``start_payment``,
       ``start_token_creation`` and their cards) take no key from you, and the ``checkout`` tool
       makes and keeps its own key.
+    - ``accepts``: an action may also declare ``accepts: [{field, values?, description}, …]`` —
+      OPTIONAL payload fields, with the ``values`` each one takes and what each value does (read the
+      ``description``). Leaving the field out takes the default the description names. When the
+      values lead to outcomes the user would care about (which rail a card is added on, which
+      credential a token carries, how an order is settled), they are a CHOICE for the user (see USER
+      CHOOSES below): describe the options in plain words, then put the field with the value the
+      user picked into the payload.
 
     USER CHOOSES — never auto-select. When the current card offers a CHOICE (a list with multiple
     rows, or several options: hotels, room types, room rates, flight offers, vehicle classes, payment
-    methods), present the options to the user and send the chosen action ONLY after the user picks.
+    methods, or an action's ``accepts`` values that change the outcome), present the options to the
+    user and send the chosen action ONLY after the user picks.
     Do not pick by price/distance/rating/position, and do not auto-pick even a single option — confirm
     it with the user first.
 
@@ -1127,14 +1135,19 @@ async def act(session_id: str, component: str, action: str, payload: dict[str, A
     another store. The REFUND entry card does NOT accept ``provider_id``: passing it has no effect,
     because a refund always returns to the original charge's store.
 
-    MASTERCARD AGENT PAY card binding: ``act(sid, "payment.method-add", "submit",
-    {"brand": "mastercard_agentpay"})`` — nothing else. Do NOT ask the user for a card number or an
-    email, and never take card details into the conversation. The reply is
+    ADDING A MASTERCARD — TWO RAILS, the user picks (declared in ``payment.method-add#submit``'s
+    ``accepts``, field ``brand``). When the user has not said which, ask them before submitting:
+      1. Acquiring gateway — submit WITHOUT ``mastercard_agentpay`` (``{}``; a prefilled ``brand`` such
+         as ``mastercard`` also lands here): the unified card page, no Mastercard passkey.
+      2. Mastercard Agent Pay — submit ``{"brand": "mastercard_agentpay"}``: the page accepts only
+         Mastercard cards; the cardholder completes the issuer's one-time code AND creates or links a
+         Mastercard passkey (skipping the passkey fails the add with ``PASSKEY_NOT_CREATED``), and
+         the card then pays only through a token from ``start_token_creation``.
+    A card stays on the rail it was added on. Either way do NOT ask the user for a card number or
+    an email, and never take card details into the conversation. The reply is
     ``payment.method-add-required-card``: ``open_url`` its ``link_url`` (the cardholder enters the
-    Mastercard card on the platform's card page and completes Mastercard authentication there; a
-    non-Mastercard card is refused), send the ``bound`` callback, then
-    ``poll(sid, "payment.method-add-await-card")`` until ACTIVE / FAILED / EXPIRED. Paying with the
-    card still needs ``start_token_creation``."""
+    card on the platform's card page), send the ``bound`` callback, then
+    ``poll(sid, "payment.method-add-await-card")`` until ACTIVE / FAILED / EXPIRED."""
     bridge = _get_bridge()
     payload = payload or {}
     # 入口 form 卡的预填字段兜底：编排器已把抽取结果（如 list_statuses）预填进上一张 form 卡的 data，
@@ -1300,21 +1313,23 @@ async def start_payment(
         stated one — never prompt for it.) The optional ``brand`` only chooses **which rail**, NOT
         the card brand:
           · ``brand:"unionpay"`` → UnionPay Agent Pay enrollment (its own ``enroll_url``).
-          · **omitted** (or ``"card"`` / anything that is not ``unionpay``) → the ONE platform-hosted
-            **unified card-entry page**. Submit ``{}`` and open the returned
+          · **omitted** (or ``"card"`` / anything that is not ``unionpay`` or ``mastercard_agentpay``)
+            → the ONE platform-hosted **unified card-entry page**. Submit ``{}`` and open the returned
             ``link_url``: the cardholder types the card there and **the page itself routes by the
             card's BIN** — Visa (4…) runs the native VTS + Payment Passkey rail, any other brand
-            (Mastercard, …) runs the acquiring-gateway rail. So you do NOT need to know the brand up front, and there is
-            nothing to pass for "Visa" vs "Mastercard".
+            (Mastercard, …) runs the acquiring-gateway rail. For a Visa there is nothing to pass.
         ⚠️ Omitting ``brand`` does **NOT** default to UnionPay — it goes to the unified card page.
         To bind a UnionPay card you MUST pass ``brand:"unionpay"`` explicitly. (Legacy note: any
-        non-``unionpay`` value still lands on the unified card page, since the gate is simply
-        "is it unionpay or not" — do not emit a card-brand name here.)
+        other value still lands on the unified card page — do not emit a card-brand name here.)
           · ``brand:"mastercard_agentpay"`` → Mastercard AGENT PAY binding. Submit just
             ``{"brand":"mastercard_agentpay"}`` — do NOT ask for a card number or an email.
             Reply ``payment.method-add-required-card`` → ``open_url`` its ``link_url`` (the cardholder
             enters the Mastercard card and completes Mastercard authentication on the platform's card
             page) → ``bound`` → ``poll`` ``payment.method-add-await-card`` to ACTIVE / FAILED / EXPIRED.
+        A MASTERCARD can therefore be added on TWO rails — the acquiring gateway (omitted ``brand``)
+        or Mastercard Agent Pay (``mastercard_agentpay``, needs the issuer's one-time code AND a
+        Mastercard passkey). The form's ``submit`` lists these values in ``accepts``. When the user
+        adds a Mastercard without naming the rail, ASK which one; never pick it for them.
         A Mastercard Agent Pay card can NOT be charged on THIS direct-charge rail: it needs an
         authentication page on every payment, so mint a token for it with ``start_token_creation``
         and settle with that ``payment_token_id``.
@@ -1896,6 +1911,12 @@ BUILDING THE PAYLOAD — read it from the card, do not guess
     for it). Today that is the write actions' `idempotency_key` (see IDEMPOTENCY KEYS below). A
     field written `<list>[].<name>` (e.g. `selected_rates[].idempotency_key`) goes into EVERY item
     of that list.
+  • An action may also declare `accepts: [{field, values?, description}, …]`  ->  OPTIONAL payload
+    fields, with the `values` each one takes and what each value does (read the `description`).
+    Leaving the field out takes the default the description names. When the values lead to
+    different outcomes for the user (e.g. `payment.method-add#submit` `brand`: a Mastercard can be
+    added on the acquiring gateway or on Mastercard Agent Pay), they are the USER's choice: describe
+    the options and send the value the user picked. Never pick one for them.
   • A form card (kind="form") `submit`/`confirm`  ->  payload = the fields present in the card's
     `data` (already-prefilled values) PLUS every field the user has ALREADY stated anywhere in the
     conversation (e.g. traveler/guest name, phone, email — even if the card didn't prefill them).
@@ -2084,9 +2105,14 @@ PAYMENT — INDEPENDENT NETWORK-TOKEN DIRECT CHARGE is the DEFAULT MAIN PATH (ow
         every field is optional, and you must NOT ask the user for an email (the server uses its own
         placeholder, mails the cardholder nothing, and you pass the binding link to the buyer). `brand`
         picks the RAIL, not the card brand: `unionpay` → UPI enrollment; omitted → the unified
-        card-entry page, which detects Visa vs Mastercard from the BIN itself. Omitting `brand`
-        does NOT mean UnionPay — pass `unionpay` explicitly for that. Never pick the rail for the user.
-  • MASTERCARD AGENT PAY (rail value `mastercard_agentpay`): submit `payment.method-add#submit` with
+        card-entry page, which detects Visa vs Mastercard from the BIN itself; `mastercard_agentpay`
+        → Mastercard Agent Pay (below). Omitting `brand` does NOT mean UnionPay — pass `unionpay`
+        explicitly for that. For a MASTERCARD ask a second question: the acquiring gateway (omit
+        `brand`, no Mastercard passkey) or Mastercard Agent Pay (`mastercard_agentpay`, needs the
+        issuer's one-time code AND a Mastercard passkey) — the form's `submit` lists these values in
+        `accepts`. Never pick the rail for the user.
+  • MASTERCARD AGENT PAY (rail value `mastercard_agentpay`, ONE of the two Mastercard rails — only
+    when the user chose it): submit `payment.method-add#submit` with
     just {"brand":"mastercard_agentpay"} — do NOT ask for a card number or an email. Reply
     `payment.method-add-required-card` → open_url its link_url (the cardholder enters the Mastercard
     card and completes Mastercard authentication on the platform's card page; non-Mastercard cards
