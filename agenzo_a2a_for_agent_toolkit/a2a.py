@@ -167,11 +167,17 @@ def task_state(task: dict[str, Any]) -> str:
 # ``requires``：该动作 payload 必须带、值由调用方自己给（卡片 data 里没有）的字段清单，形如
 # ``[{"field": "idempotency_key", "description": "..."}]``；逐笔写写成 ``selected_rates[].idempotency_key``
 # 这类「列表[].字段」。不投影的话模型看不到它，写动作会因缺幂等键被编排器拒掉。
+#
+# ``accepts``：与 ``requires`` 对称——该动作**可选**的 payload 字段、可取的 ``values`` 与各自后果，形如
+# ``[{"field": "brand", "values": ["card", "mastercard_agentpay", "unionpay"], "description": "..."}]``。
+# 它是「这个动作能走哪几条路」唯一的结构化载体（加卡的轨、建令牌的凭证形态、订单 pay 的结算轨）。
+# 不投影的话模型只能从工具说明的散文里推选项，实测会漏掉其中一条、或替用户选掉。
 _ACTION_KEYS = (
     "id",
     "dispatch",
     "carries",
     "requires",
+    "accepts",
     "scenario",
     "capability",
     "data_ref",
